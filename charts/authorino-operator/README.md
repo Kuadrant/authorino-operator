@@ -14,7 +14,11 @@ helm install \
 
 ### Parameters
 
-**Coming soon!** At the moment, there's no configuration parameters exposed.
+| Name                          | Description                                                       | Default                                                               |
+|-------------------------------|-------------------------------------------------------------------|-----------------------------------------------------------------------|
+| `controllerManager.resources` | Resource requests and limits for the authorino-operator manager container | `{"limits":{"cpu":"200m","memory":"300Mi"},"requests":{"cpu":"200m","memory":"200Mi"}}` |
+
+The defaults are generated from `config/manager/manager.yaml` by `make helm-build`.
 
 ## Usage
 
