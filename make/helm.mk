@@ -14,7 +14,12 @@ helm-build: yq kustomize manifests ## Build the helm chart from kustomize manife
 	cd config/authorino/webhook && $(KUSTOMIZE) edit set namespace "{{ .Release.Namespace }}"
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(OPERATOR_IMAGE)
 	# Build the helm chart templates from kustomize manifests
-	$(KUSTOMIZE) build config/helm > $(CHART_DIRECTORY)/templates/manifests.yaml
+	# Template the controller manager resources, defaults taken from config/manager
+	$(KUSTOMIZE) build config/helm \
+		| sed 's/resources: HELM_CONTROLLER_MANAGER_RESOURCES/resources: {{- toYaml .Values.controllerManager.resources | nindent 10 }}/' \
+		> $(CHART_DIRECTORY)/templates/manifests.yaml
+	R="$$($(YQ) eval 'select(.kind == "Deployment") | .spec.template.spec.containers[0].resources' config/manager/manager.yaml)" \
+		$(YQ) eval '.controllerManager.resources = env(R)' -i $(CHART_DIRECTORY)/values.yaml
 	V="$(BUNDLE_VERSION)" $(YQ) -i e '.version = strenv(V)' $(CHART_DIRECTORY)/Chart.yaml
 	V="$(BUNDLE_VERSION)" $(YQ) -i e '.appVersion = strenv(V)' $(CHART_DIRECTORY)/Chart.yaml
 	# Roll back edit

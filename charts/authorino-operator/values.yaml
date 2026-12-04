@@ -1,1 +1,9 @@
-# For its first iteration, this chart won't be configurable with helm settings
+controllerManager:
+  # Resource requests and limits for the authorino-operator controller manager container
+  resources:
+    limits:
+      cpu: 200m
+      memory: 300Mi
+    requests:
+      cpu: 200m
+      memory: 200Mi

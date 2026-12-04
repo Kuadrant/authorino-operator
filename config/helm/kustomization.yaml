@@ -4,3 +4,11 @@ namespace: authorino-operator
 resources:
 - ../authorino
 - ../default
+patches:
+- patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/resources
+      value: HELM_CONTROLLER_MANAGER_RESOURCES
+  target:
+    kind: Deployment
+    name: authorino-operator
