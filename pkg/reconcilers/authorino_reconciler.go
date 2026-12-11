@@ -23,6 +23,8 @@ type AuthorinoReconciler struct {
 	client.Client
 	Log    logr.Logger
 	Scheme *runtime.Scheme
+	// ClusterWide restricts which namespaces may host cluster-wide instances.
+	ClusterWide ClusterWidePolicy
 }
 
 func (r *AuthorinoReconciler) ReconcileAuthorinoDeployment(ctx context.Context, authorinoInstance *api.Authorino) error {
