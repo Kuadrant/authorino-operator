@@ -94,6 +94,9 @@ var _ = BeforeSuite(func() {
 		Client: k8sClient,
 		Log:    ctrl.Log.WithName("authorino-operator").WithName("controller").WithName("Authorino"),
 		Scheme: mgr.GetScheme(),
+		// The suite treats testAuthorinoNamespace as the operator namespace and
+		// allow-lists the extra namespaces used by multi-namespace tests.
+		ClusterWide: reconcilers.NewClusterWidePolicy(testAuthorinoNamespace, []string{"authorino-ns-a", "authorino-ns-b"}),
 	}
 
 	err = (&AuthorinoReconciler{

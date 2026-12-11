@@ -108,6 +108,27 @@ spec:
 EOF
 ```
 
+### Cluster-wide instances
+
+A cluster-wide instance (`spec.clusterWide: true`) is bound to the `authorino-manager-role` ClusterRole, which can read Secrets in every namespace. To stop anyone who can create `Authorino` CRs in a single namespace from obtaining that access, the operator only honours `spec.clusterWide: true` for CRs in:
+
+- the operator's own namespace (taken from the `OPERATOR_NAMESPACE` environment variable, or else the namespace of the operator's ServiceAccount), and
+- the namespaces listed in the `CLUSTER_WIDE_NAMESPACES` environment variable of the operator (comma-separated). The value `*` allows every namespace, which restores the previous behaviour.
+
+A cluster-wide `Authorino` CR in any other namespace is not deployed: the operator revokes the instance's cluster-scoped binding, if any, and sets the `Ready` condition to `False` with reason `ClusterWideNotPermitted`. Set `spec.clusterWide: false`, move the CR to an allowed namespace, or have a cluster administrator add the namespace to `CLUSTER_WIDE_NAMESPACES`.
+
+When installed via OLM, set the variable through the Subscription:
+
+```yaml
+spec:
+  config:
+    env:
+      - name: CLUSTER_WIDE_NAMESPACES
+        value: authorino
+```
+
+For additional controls over `spec.clusterWide`, `spec.image` and `spec.supersedingHostSubsets`, see [Preventing namespace to cluster privilege escalation](docs/user-guides/preventing-privilege-escalation.md).
+
 ## The `Authorino` Custom Resource Definition (CRD)
 
 API to install, manage and configure Authorino authorization services .
@@ -126,7 +147,7 @@ the state of the Kubernetes Deployment and associated resources, based on the st
 
 | Field                    |            Type             | Description                                                                                                                                                                                                                             | Required/Default                                      |
 |--------------------------|:---------------------------:|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------|
-| clusterWide              |           Boolean           | Sets the Authorino instance's [watching scope](https://github.com/Kuadrant/authorino/blob/main/docs/architecture.md#cluster-wide-vs-namespaced-instances) – cluster-wide or namespaced.                                                 | Default: `true` (cluster-wide)                        |
+| clusterWide              |           Boolean           | Sets the Authorino instance's [watching scope](https://github.com/Kuadrant/authorino/blob/main/docs/architecture.md#cluster-wide-vs-namespaced-instances) – cluster-wide or namespaced. Only honoured in [allowed namespaces](#cluster-wide-instances).                     | Default: `false` (namespaced)                         |
 | authConfigLabelSelectors |           String            | [Label selectors](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors) used by the Authorino instance to filter `AuthConfig`-related reconciliation events.                                       | Default: empty (all AuthConfigs are watched)          |
 | secretLabelSelectors     |           String            | [Label selectors](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors) used by the Authorino instance to filter `Secret`-related reconciliation events (API key and mTLS authentication methods). | Default: `authorino.kuadrant.io/managed-by=authorino` |
 | supersedingHostSubsets   |           Boolean           | Enable/disable allowing AuthConfigs to supersede strict subsets of hosts already taken.                                                                                                                                                 | Default: `false`                                      |

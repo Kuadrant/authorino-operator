@@ -111,6 +111,12 @@ func (r *AuthorinoReconciler) Reconcile(eventCtx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
+	// A cluster-wide instance can read Secrets in every namespace, so only
+	// trusted namespaces may request one.
+	if authorinoInstance.Spec.ClusterWide && !r.ClusterWide.Allows(authorinoInstance.Namespace) {
+		return ctrl.Result{}, r.RejectClusterWide(ctx, authorinoInstance)
+	}
+
 	if err := r.installationPreflightCheck(authorinoInstance); err != nil {
 		return ctrl.Result{Requeue: true}, err
 	}

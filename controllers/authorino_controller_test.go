@@ -524,6 +524,67 @@ var _ = Describe("Authorino controller", func() {
 		})
 	})
 
+	Context("Cluster-wide authorino in a namespace that is not allowed", func() {
+		const tenantNamespace = "authorino-tenant"
+
+		BeforeEach(func(ctx context.Context) {
+			namespace := &k8score.Namespace{ObjectMeta: v1.ObjectMeta{Name: tenantNamespace}}
+			if err := k8sClient.Create(ctx, namespace); err != nil && !apierrors.IsAlreadyExists(err) {
+				Expect(err).ToNot(HaveOccurred())
+			}
+		})
+
+		It("Should reject it without granting cluster-scoped permissions, and recover once namespaced", func(ctx context.Context) {
+			instance := &api.Authorino{
+				TypeMeta:   v1.TypeMeta{APIVersion: api.GroupVersion.String(), Kind: "Authorino"},
+				ObjectMeta: v1.ObjectMeta{Name: "tenant-authorino", Namespace: tenantNamespace},
+				Spec: api.AuthorinoSpec{
+					Image:       "example.com/authorino:latest",
+					Replicas:    pointer.Int32(1),
+					ClusterWide: true,
+					Listener:    api.Listener{Tls: api.Tls{Enabled: pointer.Bool(false)}},
+					OIDCServer:  api.OIDCServer{Tls: api.Tls{Enabled: pointer.Bool(false)}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
+			instanceKey := namespacedName(tenantNamespace, instance.Name)
+
+			Eventually(func(g Gomega, ctx context.Context) {
+				current := &api.Authorino{}
+				g.Expect(k8sClient.Get(ctx, instanceKey, current)).To(Succeed())
+				g.Expect(current.Status.Conditions).To(ContainElement(SatisfyAll(
+					HaveField("Type", api.ConditionReady),
+					HaveField("Status", k8score.ConditionFalse),
+					HaveField("Reason", "ClusterWideNotPermitted"),
+				)))
+			}).WithContext(ctx).Should(Succeed())
+
+			managerBindingKey := types.NamespacedName{Name: tenantNamespace + "." + instance.Name + "-" + reconcilers.AuthorinoManagerClusterRoleBindingName}
+			Consistently(func(g Gomega, ctx context.Context) {
+				err := k8sClient.Get(ctx, managerBindingKey, &k8srbac.ClusterRoleBinding{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				err = k8sClient.Get(ctx, instanceKey, &k8sapps.Deployment{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}, "2s", "500ms").WithContext(ctx).Should(Succeed())
+
+			// Switching to a namespaced instance is reconciled normally.
+			Eventually(func(g Gomega, ctx context.Context) {
+				current := &api.Authorino{}
+				g.Expect(k8sClient.Get(ctx, instanceKey, current)).To(Succeed())
+				current.Spec.ClusterWide = false
+				g.Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			}).WithContext(ctx).Should(Succeed())
+
+			sa := authorinoResources.GetAuthorinoServiceAccount(tenantNamespace, instance.Name, nil)
+			roleBinding := authorinoResources.GetAuthorinoRoleBinding(tenantNamespace, instance.Name, reconcilers.AuthorinoManagerClusterRoleBindingName, "ClusterRole", reconcilers.AuthorinoManagerClusterRoleName, sa, nil)
+			Eventually(func(g Gomega, ctx context.Context) {
+				g.Expect(k8sClient.Get(ctx, instanceKey, &k8sapps.Deployment{})).To(Succeed())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(roleBinding), &k8srbac.RoleBinding{})).To(Succeed())
+			}).WithContext(ctx).Should(Succeed())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, managerBindingKey, &k8srbac.ClusterRoleBinding{}))).To(BeTrue())
+		})
+	})
+
 	Context("Legacy ClusterRoleBinding migration", func() {
 		It("Should remove the pre-namespace-qualified ClusterRoleBinding after reconcile", func(ctx context.Context) {
 			authorinoInstance := newFullAuthorinoInstance()
