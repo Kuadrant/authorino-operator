@@ -178,6 +178,15 @@ func (r *AuthorinoReconciler) cleanupLegacyClusterRoleBindings(ctx context.Conte
 			logger.Error(err, "failed to clean up legacy ClusterRoleBinding")
 		}
 	}
+
+	// Early operator versions bound every cluster-wide instance through a single
+	// shared binding. Drop this instance from it: a cluster-wide instance already
+	// has its own binding at this point, and a namespaced one must not keep
+	// cluster-wide access through a grant left over from before an upgrade.
+	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
+	if err := r.removeFromSharedManagerClusterRoleBinding(ctx, authorinoResources.GetSubjectForRoleBinding(sa)); err != nil {
+		logger.Error(err, "failed to clean up shared legacy ClusterRoleBinding")
+	}
 }
 
 // deleteOwnedLegacyClusterRoleBinding deletes the legacy ClusterRoleBinding

@@ -127,8 +127,9 @@ func (r *AuthorinoReconciler) RejectClusterWide(ctx context.Context, authorino *
 // the binding layouts used by past operator versions:
 //
 //   - <namespace>.<crName>-authorino, the current per-instance binding;
-//   - <crName>-authorino, the per-instance binding before names were
-//     namespace-qualified (deleted only if it references this instance);
+//   - <crName>-authorino (and <crName>-authorino-k8s-auth), the per-instance
+//     bindings before names were namespace-qualified (deleted only if they
+//     reference this instance);
 //   - authorino, the binding shared by all cluster-wide instances in early
 //     versions, from which only this instance's subject is removed.
 func (r *AuthorinoReconciler) revokeManagerClusterRoleBindings(ctx context.Context, authorino *api.Authorino) error {
@@ -139,8 +140,13 @@ func (r *AuthorinoReconciler) revokeManagerClusterRoleBindings(ctx context.Conte
 		return fmt.Errorf("failed to delete ClusterRoleBinding %s: %w", binding.Name, err)
 	}
 
-	if err := r.deleteOwnedLegacyClusterRoleBinding(ctx, authorino, AuthorinoManagerClusterRoleBindingName); err != nil {
-		return err
+	// The rejection skips ReconcileAuthorinoPermissions, so also clean up the
+	// legacy bindings that its best-effort cleanup would otherwise remove, but
+	// return failures so the reconciliation is retried.
+	for _, suffix := range []string{AuthorinoManagerClusterRoleBindingName, AuthorinoK8sAuthClusterRoleBindingName} {
+		if err := r.deleteOwnedLegacyClusterRoleBinding(ctx, authorino, suffix); err != nil {
+			return err
+		}
 	}
 
 	return r.removeFromSharedManagerClusterRoleBinding(ctx, authorinoResources.GetSubjectForRoleBinding(sa))

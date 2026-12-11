@@ -565,4 +565,28 @@ func TestCleanupLegacyClusterRoleBindings(t *testing.T) {
 			t.Errorf("expected legacy subject to be preserved, got %+v", got.Subjects)
 		}
 	})
+
+	t.Run("removes only this instance from the shared legacy manager binding", func(t *testing.T) {
+		instance := &api.Authorino{
+			ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "team-a"},
+		}
+		ownSubject := clusterRoleBindingSubject("team-a", "gateway")
+		otherSubject := clusterRoleBindingSubject("team-b", "gateway")
+		shared := &k8srbac.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleBindingName},
+			RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName},
+			Subjects:   []k8srbac.Subject{ownSubject, otherSubject},
+		}
+		r, ctx := setupTestEnvironment(t, []client.Object{shared})
+
+		r.cleanupLegacyClusterRoleBindings(ctx, instance)
+
+		got := &k8srbac.ClusterRoleBinding{}
+		if err := r.Client.Get(ctx, client.ObjectKey{Name: shared.Name}, got); err != nil {
+			t.Fatalf("expected shared binding to be preserved, got err=%v", err)
+		}
+		if len(got.Subjects) != 1 || got.Subjects[0] != otherSubject {
+			t.Errorf("expected only %+v to remain, got %+v", otherSubject, got.Subjects)
+		}
+	})
 }

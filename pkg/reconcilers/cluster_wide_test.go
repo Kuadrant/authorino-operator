@@ -91,6 +91,11 @@ func TestRejectClusterWideRevokesBindingAndSetsStatus(t *testing.T) {
 		RoleRef:    managerRoleRef,
 		Subjects:   []k8srbac.Subject{ownSubject},
 	}
+	legacyK8sAuthBinding := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Name + "-" + AuthorinoK8sAuthClusterRoleBindingName},
+		RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoK8sAuthClusterRoleName},
+		Subjects:   []k8srbac.Subject{ownSubject},
+	}
 	sharedBinding := &k8srbac.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleBindingName},
 		RoleRef:    managerRoleRef,
@@ -99,7 +104,7 @@ func TestRejectClusterWideRevokesBindingAndSetsStatus(t *testing.T) {
 
 	c := fake.NewClientBuilder().
 		WithScheme(s).
-		WithObjects(instance, staleBinding, legacyBinding, sharedBinding).
+		WithObjects(instance, staleBinding, legacyBinding, legacyK8sAuthBinding, sharedBinding).
 		WithStatusSubresource(&api.Authorino{}).
 		Build()
 	r := &AuthorinoReconciler{Client: c, Scheme: s, ClusterWide: NewClusterWidePolicy("kuadrant-system", nil)}
@@ -109,7 +114,7 @@ func TestRejectClusterWideRevokesBindingAndSetsStatus(t *testing.T) {
 		t.Fatalf("RejectClusterWide() error = %v", err)
 	}
 
-	for _, b := range []*k8srbac.ClusterRoleBinding{staleBinding, legacyBinding} {
+	for _, b := range []*k8srbac.ClusterRoleBinding{staleBinding, legacyBinding, legacyK8sAuthBinding} {
 		err := c.Get(ctx, client.ObjectKeyFromObject(b), &k8srbac.ClusterRoleBinding{})
 		if !apierrors.IsNotFound(err) {
 			t.Errorf("expected ClusterRoleBinding %s to be deleted, got err = %v", b.Name, err)
