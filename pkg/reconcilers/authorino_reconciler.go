@@ -173,39 +173,50 @@ func (r *AuthorinoReconciler) ReconcileAuthorinoPermissions(ctx context.Context,
 func (r *AuthorinoReconciler) cleanupLegacyClusterRoleBindings(ctx context.Context, authorinoInstance *api.Authorino) {
 	logger, _ := logr.FromContext(ctx)
 
-	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
-	ownSubject := authorinoResources.GetSubjectForRoleBinding(sa)
-
 	for _, suffix := range []string{AuthorinoManagerClusterRoleBindingName, AuthorinoK8sAuthClusterRoleBindingName} {
-		legacyName := fmt.Sprintf("%s-%s", authorinoInstance.Name, suffix)
-
-		binding := &k8srbac.ClusterRoleBinding{}
-		if err := r.Client.Get(ctx, client.ObjectKey{Name: legacyName}, binding); err != nil {
-			if !k8serrors.IsNotFound(err) {
-				logger.Error(err, "failed to get legacy ClusterRoleBinding", "name", legacyName)
-			}
-			continue
-		}
-
-		if !authorinoResources.SubjectIncluded(binding.Subjects, ownSubject) {
-			// The binding does not reference this instance's ServiceAccount, so
-			// it was created for a different Authorino instance (e.g. one sharing
-			// the CR name in another namespace). Leave it untouched.
-			logger.Info("skipping legacy ClusterRoleBinding not owned by this instance", "name", legacyName)
-			continue
-		}
-
-		// Delete only the exact object that was validated: the resourceVersion and
-		// UID preconditions make the delete fail rather than remove a binding that
-		// changed between the Get and the Delete.
-		preconditions := client.Preconditions{
-			UID:             &binding.UID,
-			ResourceVersion: &binding.ResourceVersion,
-		}
-		if err := r.Client.Delete(ctx, binding, preconditions); err != nil && !k8serrors.IsNotFound(err) {
-			logger.Error(err, "failed to delete legacy ClusterRoleBinding", "name", legacyName)
+		if err := r.deleteOwnedLegacyClusterRoleBinding(ctx, authorinoInstance, suffix); err != nil {
+			logger.Error(err, "failed to clean up legacy ClusterRoleBinding")
 		}
 	}
+}
+
+// deleteOwnedLegacyClusterRoleBinding deletes the legacy ClusterRoleBinding
+// named <crName>-<suffix> if it references this instance's ServiceAccount.
+// A missing binding, or one that belongs to another instance, is not an error.
+func (r *AuthorinoReconciler) deleteOwnedLegacyClusterRoleBinding(ctx context.Context, authorinoInstance *api.Authorino, suffix string) error {
+	logger, _ := logr.FromContext(ctx)
+
+	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
+	ownSubject := authorinoResources.GetSubjectForRoleBinding(sa)
+	legacyName := fmt.Sprintf("%s-%s", authorinoInstance.Name, suffix)
+
+	binding := &k8srbac.ClusterRoleBinding{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: legacyName}, binding); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get legacy ClusterRoleBinding %s: %w", legacyName, err)
+	}
+
+	if !authorinoResources.SubjectIncluded(binding.Subjects, ownSubject) {
+		// The binding does not reference this instance's ServiceAccount, so
+		// it was created for a different Authorino instance (e.g. one sharing
+		// the CR name in another namespace). Leave it untouched.
+		logger.Info("skipping legacy ClusterRoleBinding not owned by this instance", "name", legacyName)
+		return nil
+	}
+
+	// Delete only the exact object that was validated: the resourceVersion and
+	// UID preconditions make the delete fail rather than remove a binding that
+	// changed between the Get and the Delete.
+	preconditions := client.Preconditions{
+		UID:             &binding.UID,
+		ResourceVersion: &binding.ResourceVersion,
+	}
+	if err := r.Client.Delete(ctx, binding, preconditions); err != nil && !k8serrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete legacy ClusterRoleBinding %s: %w", legacyName, err)
+	}
+	return nil
 }
 
 func (r *AuthorinoReconciler) reconcileManagerClusterRoleBinding(ctx context.Context, authorinoInstance *api.Authorino) error {

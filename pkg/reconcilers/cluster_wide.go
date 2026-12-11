@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
+	k8srbac "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/kuadrant/authorino-operator/api/v1beta1"
 	authorinoResources "github.com/kuadrant/authorino-operator/pkg/resources"
@@ -110,9 +112,7 @@ func (r *AuthorinoReconciler) RejectClusterWide(ctx context.Context, authorino *
 		return err
 	}
 
-	sa := authorinoResources.GetAuthorinoServiceAccount(authorino.Namespace, authorino.Name, authorino.Labels)
-	binding := authorinoResources.GetAuthorinoClusterRoleBinding(authorino.Namespace, authorino.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, authorino.Labels)
-	if err := r.Client.Delete(ctx, binding); err != nil && !k8serrors.IsNotFound(err) {
+	if err := r.revokeManagerClusterRoleBindings(ctx, authorino); err != nil {
 		return fmt.Errorf("failed to revoke cluster-wide permissions of %s/%s: %w", authorino.Namespace, authorino.Name, err)
 	}
 
@@ -120,4 +120,64 @@ func (r *AuthorinoReconciler) RejectClusterWide(ctx context.Context, authorino *
 	logger.Info("rejected cluster-wide authorino instance", "namespace", authorino.Namespace, "name", authorino.Name)
 
 	return r.updateStatusConditions(authorino, statusNotReady(statusClusterWideNotPermitted, message))
+}
+
+// revokeManagerClusterRoleBindings removes every cluster-scoped grant of the
+// authorino-manager-role ClusterRole to the instance's ServiceAccount, across
+// the binding layouts used by past operator versions:
+//
+//   - <namespace>.<crName>-authorino, the current per-instance binding;
+//   - <crName>-authorino, the per-instance binding before names were
+//     namespace-qualified (deleted only if it references this instance);
+//   - authorino, the binding shared by all cluster-wide instances in early
+//     versions, from which only this instance's subject is removed.
+func (r *AuthorinoReconciler) revokeManagerClusterRoleBindings(ctx context.Context, authorino *api.Authorino) error {
+	sa := authorinoResources.GetAuthorinoServiceAccount(authorino.Namespace, authorino.Name, authorino.Labels)
+
+	binding := authorinoResources.GetAuthorinoClusterRoleBinding(authorino.Namespace, authorino.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, authorino.Labels)
+	if err := r.Client.Delete(ctx, binding); err != nil && !k8serrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete ClusterRoleBinding %s: %w", binding.Name, err)
+	}
+
+	if err := r.deleteOwnedLegacyClusterRoleBinding(ctx, authorino, AuthorinoManagerClusterRoleBindingName); err != nil {
+		return err
+	}
+
+	return r.removeFromSharedManagerClusterRoleBinding(ctx, authorinoResources.GetSubjectForRoleBinding(sa))
+}
+
+// removeFromSharedManagerClusterRoleBinding removes subject from the shared
+// "authorino" ClusterRoleBinding created by early operator versions, if that
+// binding exists, grants authorino-manager-role and lists the subject. Other
+// subjects are kept. The update carries the resourceVersion that was read, so
+// a concurrent change makes it fail and the reconciliation is retried.
+func (r *AuthorinoReconciler) removeFromSharedManagerClusterRoleBinding(ctx context.Context, subject k8srbac.Subject) error {
+	shared := &k8srbac.ClusterRoleBinding{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: AuthorinoManagerClusterRoleBindingName}, shared); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get ClusterRoleBinding %s: %w", AuthorinoManagerClusterRoleBindingName, err)
+	}
+
+	if shared.RoleRef.Kind != "ClusterRole" || shared.RoleRef.Name != AuthorinoManagerClusterRoleName {
+		return nil
+	}
+
+	subjects := make([]k8srbac.Subject, 0, len(shared.Subjects))
+	for _, s := range shared.Subjects {
+		if s.Kind == subject.Kind && s.Name == subject.Name && s.Namespace == subject.Namespace {
+			continue
+		}
+		subjects = append(subjects, s)
+	}
+	if len(subjects) == len(shared.Subjects) {
+		return nil
+	}
+
+	shared.Subjects = subjects
+	if err := r.Client.Update(ctx, shared); err != nil {
+		return fmt.Errorf("failed to remove %s/%s from ClusterRoleBinding %s: %w", subject.Namespace, subject.Name, AuthorinoManagerClusterRoleBindingName, err)
+	}
+	return nil
 }

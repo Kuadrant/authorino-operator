@@ -78,12 +78,28 @@ func TestRejectClusterWideRevokesBindingAndSetsStatus(t *testing.T) {
 		Spec:       api.AuthorinoSpec{ClusterWide: true},
 	}
 	sa := authorinoResources.GetAuthorinoServiceAccount(instance.Namespace, instance.Name, instance.Labels)
-	// A binding granted before the restriction existed.
+	ownSubject := authorinoResources.GetSubjectForRoleBinding(sa)
+	otherSA := authorinoResources.GetAuthorinoServiceAccount("other", instance.Name, nil)
+	otherSubject := authorinoResources.GetSubjectForRoleBinding(otherSA)
+	managerRoleRef := k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName}
+
+	// Bindings granted before the restriction existed, in each layout used by
+	// past operator versions.
 	staleBinding := authorinoResources.GetAuthorinoClusterRoleBinding(instance.Namespace, instance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, instance.Labels)
+	legacyBinding := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Name + "-" + AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    managerRoleRef,
+		Subjects:   []k8srbac.Subject{ownSubject},
+	}
+	sharedBinding := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    managerRoleRef,
+		Subjects:   []k8srbac.Subject{ownSubject, otherSubject},
+	}
 
 	c := fake.NewClientBuilder().
 		WithScheme(s).
-		WithObjects(instance, staleBinding).
+		WithObjects(instance, staleBinding, legacyBinding, sharedBinding).
 		WithStatusSubresource(&api.Authorino{}).
 		Build()
 	r := &AuthorinoReconciler{Client: c, Scheme: s, ClusterWide: NewClusterWidePolicy("kuadrant-system", nil)}
@@ -93,9 +109,19 @@ func TestRejectClusterWideRevokesBindingAndSetsStatus(t *testing.T) {
 		t.Fatalf("RejectClusterWide() error = %v", err)
 	}
 
-	err := c.Get(ctx, client.ObjectKeyFromObject(staleBinding), &k8srbac.ClusterRoleBinding{})
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("expected cluster-wide binding to be deleted, got err = %v", err)
+	for _, b := range []*k8srbac.ClusterRoleBinding{staleBinding, legacyBinding} {
+		err := c.Get(ctx, client.ObjectKeyFromObject(b), &k8srbac.ClusterRoleBinding{})
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("expected ClusterRoleBinding %s to be deleted, got err = %v", b.Name, err)
+		}
+	}
+
+	gotShared := &k8srbac.ClusterRoleBinding{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(sharedBinding), gotShared); err != nil {
+		t.Fatalf("shared ClusterRoleBinding must be kept: %v", err)
+	}
+	if len(gotShared.Subjects) != 1 || gotShared.Subjects[0] != otherSubject {
+		t.Errorf("shared ClusterRoleBinding subjects = %+v, want only %+v", gotShared.Subjects, otherSubject)
 	}
 
 	got := &api.Authorino{}
@@ -113,5 +139,56 @@ func TestRejectClusterWideRevokesBindingAndSetsStatus(t *testing.T) {
 	// Rejecting again when no binding exists is not an error.
 	if err := r.RejectClusterWide(ctx, got); err != nil {
 		t.Errorf("second RejectClusterWide() error = %v", err)
+	}
+}
+
+func TestRejectClusterWideKeepsBindingsOfOtherInstances(t *testing.T) {
+	s := scheme.Scheme
+	if err := api.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+
+	instance := &api.Authorino{
+		TypeMeta:   metav1.TypeMeta{APIVersion: api.GroupVersion.String(), Kind: "Authorino"},
+		ObjectMeta: metav1.ObjectMeta{Name: "authorino", Namespace: "tenant"},
+		Spec:       api.AuthorinoSpec{ClusterWide: true},
+	}
+	otherSubject := authorinoResources.GetSubjectForRoleBinding(authorinoResources.GetAuthorinoServiceAccount("kuadrant-system", instance.Name, nil))
+
+	// A legacy binding with this instance's name, but owned by the same-named
+	// instance in another namespace.
+	otherLegacy := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Name + "-" + AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName},
+		Subjects:   []k8srbac.Subject{otherSubject},
+	}
+	// An unrelated binding that happens to be named "authorino".
+	unrelatedShared := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: "something-else"},
+		Subjects:   []k8srbac.Subject{authorinoResources.GetSubjectForRoleBinding(authorinoResources.GetAuthorinoServiceAccount(instance.Namespace, instance.Name, nil))},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(instance, otherLegacy, unrelatedShared).
+		WithStatusSubresource(&api.Authorino{}).
+		Build()
+	r := &AuthorinoReconciler{Client: c, Scheme: s}
+
+	ctx := log.IntoContext(context.Background(), zap.New())
+	if err := r.RejectClusterWide(ctx, instance); err != nil {
+		t.Fatalf("RejectClusterWide() error = %v", err)
+	}
+
+	if err := c.Get(ctx, client.ObjectKeyFromObject(otherLegacy), &k8srbac.ClusterRoleBinding{}); err != nil {
+		t.Errorf("legacy binding of another instance must be kept: %v", err)
+	}
+	got := &k8srbac.ClusterRoleBinding{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(unrelatedShared), got); err != nil {
+		t.Fatalf("unrelated binding must be kept: %v", err)
+	}
+	if len(got.Subjects) != 1 {
+		t.Errorf("unrelated binding subjects changed: %+v", got.Subjects)
 	}
 }
