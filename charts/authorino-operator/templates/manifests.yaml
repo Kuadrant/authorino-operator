@@ -6179,8 +6179,8 @@ spec:
         - /manager
         env:
         - name: RELATED_IMAGE_AUTHORINO
-          value: quay.io/kuadrant/authorino:v0.26.5
-        image: quay.io/kuadrant/authorino-operator:v0.25.5
+          value: quay.io/kuadrant/authorino:v0.26.6
+        image: quay.io/kuadrant/authorino-operator:v0.25.6
         livenessProbe:
           httpGet:
             path: /healthz
