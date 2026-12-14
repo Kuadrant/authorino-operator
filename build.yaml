@@ -1,5 +1,5 @@
 config:
-  version: 0.27.1
-  replaces: authorino-operator.v0.27.0
-  authorinoVersion: 0.28.1
-  authorinoImage: quay.io/kuadrant/authorino:v0.28.1
+  version: 0.27.2
+  replaces: authorino-operator.v0.27.1
+  authorinoVersion: 0.28.2
+  authorinoImage: quay.io/kuadrant/authorino:v0.28.2
