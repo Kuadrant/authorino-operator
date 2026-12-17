@@ -51,6 +51,20 @@ func TestClusterWidePolicyZeroValueDeniesAll(t *testing.T) {
 	}
 }
 
+func TestClusterWidePolicyFromEnvIsOptIn(t *testing.T) {
+	for name, value := range map[string]string{"unset": "", "blank": "  "} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(EnvOperatorNamespace, "op-ns")
+			t.Setenv(EnvClusterWideNamespaces, value)
+
+			p, _ := ClusterWidePolicyFromEnv()
+			if !p.Allows("tenant") {
+				t.Errorf("without %s every namespace must be allowed (policy %q)", EnvClusterWideNamespaces, p.String())
+			}
+		})
+	}
+}
+
 func TestClusterWidePolicyFromEnv(t *testing.T) {
 	t.Setenv(EnvOperatorNamespace, "op-ns")
 	t.Setenv(EnvClusterWideNamespaces, "a, b")

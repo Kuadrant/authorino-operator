@@ -21,9 +21,10 @@ const (
 	// When unset, the namespace of the operator's ServiceAccount is used.
 	EnvOperatorNamespace = "OPERATOR_NAMESPACE"
 
-	// EnvClusterWideNamespaces is a comma-separated list of additional namespaces
-	// whose Authorino CRs may set spec.clusterWide: true. The value "*" allows any
-	// namespace, which restores the behaviour prior to this restriction.
+	// EnvClusterWideNamespaces turns on the restriction of cluster-wide instances.
+	// It is a comma-separated list of namespaces, in addition to the operator's
+	// own, whose Authorino CRs may set spec.clusterWide: true. When unset or empty,
+	// or set to "*", every namespace is allowed.
 	EnvClusterWideNamespaces = "CLUSTER_WIDE_NAMESPACES"
 
 	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -65,9 +66,10 @@ func NewClusterWidePolicy(operatorNamespace string, allowed []string) ClusterWid
 	return p
 }
 
-// ClusterWidePolicyFromEnv builds the policy from the operator namespace
-// (EnvOperatorNamespace, falling back to the mounted ServiceAccount namespace)
-// and EnvClusterWideNamespaces.
+// ClusterWidePolicyFromEnv builds the policy from EnvClusterWideNamespaces and
+// the operator namespace (EnvOperatorNamespace, falling back to the mounted
+// ServiceAccount namespace). The restriction is opt-in: when
+// EnvClusterWideNamespaces is unset or empty, every namespace is allowed.
 func ClusterWidePolicyFromEnv() (ClusterWidePolicy, string) {
 	operatorNamespace := strings.TrimSpace(os.Getenv(EnvOperatorNamespace))
 	if operatorNamespace == "" {
@@ -75,7 +77,11 @@ func ClusterWidePolicyFromEnv() (ClusterWidePolicy, string) {
 			operatorNamespace = strings.TrimSpace(string(b))
 		}
 	}
-	return NewClusterWidePolicy(operatorNamespace, strings.Split(os.Getenv(EnvClusterWideNamespaces), ",")), operatorNamespace
+	allowed := strings.TrimSpace(os.Getenv(EnvClusterWideNamespaces))
+	if allowed == "" {
+		return NewClusterWidePolicy(operatorNamespace, []string{"*"}), operatorNamespace
+	}
+	return NewClusterWidePolicy(operatorNamespace, strings.Split(allowed, ",")), operatorNamespace
 }
 
 // Allows reports whether an Authorino CR in namespace may be cluster-wide.

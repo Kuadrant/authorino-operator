@@ -118,10 +118,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	clusterWidePolicy, operatorNamespace := reconcilers.ClusterWidePolicyFromEnv()
-	if operatorNamespace == "" {
-		setupLog.Info("could not determine the operator namespace; cluster-wide Authorino instances are only allowed in namespaces listed in " + reconcilers.EnvClusterWideNamespaces)
-	}
+	clusterWidePolicy, _ := reconcilers.ClusterWidePolicyFromEnv()
 	setupLog.Info("cluster-wide authorino instances allowed", "namespaces", clusterWidePolicy.String())
 
 	authorinoReconciler := &reconcilers.AuthorinoReconciler{

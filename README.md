@@ -110,10 +110,14 @@ EOF
 
 ### Cluster-wide instances
 
-A cluster-wide instance (`spec.clusterWide: true`) is bound to the `authorino-manager-role` ClusterRole, which can read Secrets in every namespace. To stop anyone who can create `Authorino` CRs in a single namespace from obtaining that access, the operator only honours `spec.clusterWide: true` for CRs in:
+A cluster-wide instance (`spec.clusterWide: true`) is bound to the `authorino-manager-role` ClusterRole, which can read Secrets in every namespace. Anyone who can create `Authorino` CRs in a namespace can therefore obtain that access.
+
+To prevent this, set the `CLUSTER_WIDE_NAMESPACES` environment variable of the operator. The operator then only honours `spec.clusterWide: true` for CRs in:
 
 - the operator's own namespace (taken from the `OPERATOR_NAMESPACE` environment variable, or else the namespace of the operator's ServiceAccount), and
-- the namespaces listed in the `CLUSTER_WIDE_NAMESPACES` environment variable of the operator (comma-separated). The value `*` allows every namespace, which restores the previous behaviour.
+- the namespaces listed in `CLUSTER_WIDE_NAMESPACES` (comma-separated).
+
+When `CLUSTER_WIDE_NAMESPACES` is unset, empty or `*`, every namespace is allowed.
 
 A cluster-wide `Authorino` CR in any other namespace is not deployed: the operator revokes the instance's cluster-scoped binding, if any, and sets the `Ready` condition to `False` with reason `ClusterWideNotPermitted`. Set `spec.clusterWide: false`, move the CR to an allowed namespace, or have a cluster administrator add the namespace to `CLUSTER_WIDE_NAMESPACES`.
 
