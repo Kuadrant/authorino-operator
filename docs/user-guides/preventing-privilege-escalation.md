@@ -8,6 +8,17 @@ The [ValidatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-auth
 
 **Kubernetes 1.30 or newer.** ValidatingAdmissionPolicy reached GA in Kubernetes 1.30, which is where the `admissionregistration.k8s.io/v1` API used throughout this guide is served. On older clusters the manifests in step 3 will be rejected.
 
+**No wildcard verbs on `authorinos` for subjects you want to restrict.** The policy checks the custom verbs with `authorizer.requestResource.check()`, and a role that grants `verbs: ["*"]` on `authorinos` satisfies every custom verb. Such subjects are exempt from the policy. In particular:
+
+- **OLM (OLMv0) installs with role aggregation enabled.** OLM generates an `admin` ClusterRole for each CRD the operator owns, with `verbs: ["*"]`, and aggregates it into the default `admin` ClusterRole. Every namespace admin then passes the checks. Disable role aggregation (on OpenShift, `spec.features.roleAggregation.disable: true` in the `OLMConfig` named `cluster`), or make sure no restricted subject is bound to the default `admin` role, before relying on this policy.
+- **Your own roles.** List explicit verbs (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`) on `authorinos`, not `*`.
+
+To check a subject, ask the API server whether it holds a custom verb. Anything other than `no` means the policy does not restrict it (`kubectl` warns that the verb is not a known one; that is expected):
+
+```sh
+kubectl auth can-i set-cluster-wide authorinos.operator.authorino.kuadrant.io --as=<subject> -n <namespace>
+```
+
 The policy:
 
 <table>
@@ -242,7 +253,7 @@ EOF
 Try to create resources that break the rules. Run these as a regular user (one *without* the permissions) and all of them should be **rejected**:
 
 > [!NOTE]
-> Don't run these as a cluster admin. Anything with wildcard access (`verbs: ["*"]`) — which cluster admins have — satisfies the `set-cluster-wide` / `set-image` / `set-superseding-host-subsets` checks and is treated as exempt, so the request would be **allowed** and a real cluster-wide instance created. Use an ordinary user (or `--as=<unauthorized-subject>`) to see the policy block.
+> Don't run these as a cluster admin, or as a namespace admin while OLM role aggregation is enabled (see [Prerequisites](#prerequisites)). Anything with wildcard access (`verbs: ["*"]`) — which cluster admins have — satisfies the `set-cluster-wide` / `set-image` / `set-superseding-host-subsets` checks and is treated as exempt, so the request would be **allowed** and a real cluster-wide instance created. Use an ordinary user (or `--as=<unauthorized-subject>`) to see the policy block.
 
 ```sh
 # Authorino with clusterWide: true — should be DENIED
