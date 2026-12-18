@@ -30,7 +30,6 @@ import (
 
 	api "github.com/kuadrant/authorino-operator/api/v1beta1"
 	"github.com/kuadrant/authorino-operator/pkg/reconcilers"
-	authorinoResources "github.com/kuadrant/authorino-operator/pkg/resources"
 )
 
 // AuthorinoReconciler reconciles a Authorino object
@@ -85,7 +84,10 @@ func (r *AuthorinoReconciler) Reconcile(eventCtx context.Context, req ctrl.Reque
 
 	// authorino has been marked for deletion
 	if authorinoInstance.GetDeletionTimestamp() != nil && controllerutil.ContainsFinalizer(authorinoInstance, authorinoFinalizer) {
-		r.cleanupClusterScopedPermissions(ctx, req.NamespacedName, authorinoInstance.Labels)
+		// Keep the finalizer until every cluster-scoped grant is gone.
+		if err := r.RevokeClusterScopedPermissions(ctx, authorinoInstance); err != nil {
+			return ctrl.Result{}, err
+		}
 
 		controllerutil.RemoveFinalizer(authorinoInstance, authorinoFinalizer)
 		err = r.Client.Update(ctx, authorinoInstance)
@@ -146,26 +148,6 @@ func (r *AuthorinoReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&k8sapps.Deployment{}).
 		For(&api.Authorino{}).
 		Complete(r)
-}
-
-// TODO: this method should return error
-func (r *AuthorinoReconciler) cleanupClusterScopedPermissions(ctx context.Context, crNamespacedName types.NamespacedName, labels map[string]string) {
-	crName := crNamespacedName.Name
-	sa := authorinoResources.GetAuthorinoServiceAccount(crNamespacedName.Namespace, crName, labels)
-
-	// we only care about cluster-scoped role bindings for the cleanup
-	// namespaced ones are garbage collected automatically by k8s because of the owner reference
-
-	// Delete instance-specific ClusterRoleBindings
-	managerBinding := authorinoResources.GetAuthorinoClusterRoleBinding(crNamespacedName.Namespace, crName, reconcilers.AuthorinoManagerClusterRoleBindingName, reconcilers.AuthorinoManagerClusterRoleName, sa, labels)
-	if err := r.Client.Delete(ctx, managerBinding); err != nil && !errors.IsNotFound(err) {
-		r.Log.Error(err, "failed to delete ClusterRoleBinding", "name", managerBinding.Name)
-	}
-
-	k8sAuthBinding := authorinoResources.GetAuthorinoClusterRoleBinding(crNamespacedName.Namespace, crName, reconcilers.AuthorinoK8sAuthClusterRoleBindingName, reconcilers.AuthorinoK8sAuthClusterRoleName, sa, labels)
-	if err := r.Client.Delete(ctx, k8sAuthBinding); err != nil && !errors.IsNotFound(err) {
-		r.Log.Error(err, "failed to delete ClusterRoleBinding", "name", k8sAuthBinding.Name)
-	}
 }
 
 func (r *AuthorinoReconciler) installationPreflightCheck(authorino *api.Authorino) error {

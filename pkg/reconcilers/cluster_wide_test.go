@@ -188,9 +188,17 @@ func TestRejectClusterWideKeepsBindingsOfOtherInstances(t *testing.T) {
 		Subjects:   []k8srbac.Subject{authorinoResources.GetSubjectForRoleBinding(authorinoResources.GetAuthorinoServiceAccount(instance.Namespace, instance.Name, nil))},
 	}
 
+	// A legacy binding of CR "tenant.authorino" in namespace "team", whose name
+	// equals this instance's namespace-qualified binding name.
+	collidingLegacy := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Namespace + "." + instance.Name + "-" + AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName},
+		Subjects:   []k8srbac.Subject{authorinoResources.GetSubjectForRoleBinding(authorinoResources.GetAuthorinoServiceAccount("team", instance.Namespace+"."+instance.Name, nil))},
+	}
+
 	c := fake.NewClientBuilder().
 		WithScheme(s).
-		WithObjects(instance, otherLegacy, unrelatedShared).
+		WithObjects(instance, otherLegacy, unrelatedShared, collidingLegacy).
 		WithStatusSubresource(&api.Authorino{}).
 		Build()
 	r := &AuthorinoReconciler{Client: c, Scheme: s}
@@ -203,11 +211,68 @@ func TestRejectClusterWideKeepsBindingsOfOtherInstances(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(otherLegacy), &k8srbac.ClusterRoleBinding{}); err != nil {
 		t.Errorf("legacy binding of another instance must be kept: %v", err)
 	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(collidingLegacy), &k8srbac.ClusterRoleBinding{}); err != nil {
+		t.Errorf("legacy binding colliding with the namespace-qualified name must be kept: %v", err)
+	}
 	got := &k8srbac.ClusterRoleBinding{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(unrelatedShared), got); err != nil {
 		t.Fatalf("unrelated binding must be kept: %v", err)
 	}
 	if len(got.Subjects) != 1 {
 		t.Errorf("unrelated binding subjects changed: %+v", got.Subjects)
+	}
+}
+
+func TestRevokeClusterScopedPermissions(t *testing.T) {
+	s := scheme.Scheme
+	if err := api.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+
+	instance := &api.Authorino{
+		ObjectMeta: metav1.ObjectMeta{Name: "authorino", Namespace: "tenant"},
+		Spec:       api.AuthorinoSpec{ClusterWide: true},
+	}
+	sa := authorinoResources.GetAuthorinoServiceAccount(instance.Namespace, instance.Name, nil)
+	ownSubject := authorinoResources.GetSubjectForRoleBinding(sa)
+	otherSubject := authorinoResources.GetSubjectForRoleBinding(authorinoResources.GetAuthorinoServiceAccount("other", instance.Name, nil))
+	managerRoleRef := k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName}
+
+	managerBinding := authorinoResources.GetAuthorinoClusterRoleBinding(instance.Namespace, instance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, nil)
+	k8sAuthBinding := authorinoResources.GetAuthorinoClusterRoleBinding(instance.Namespace, instance.Name, AuthorinoK8sAuthClusterRoleBindingName, AuthorinoK8sAuthClusterRoleName, sa, nil)
+	legacyBinding := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Name + "-" + AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    managerRoleRef,
+		Subjects:   []k8srbac.Subject{ownSubject},
+	}
+	sharedBinding := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    managerRoleRef,
+		Subjects:   []k8srbac.Subject{ownSubject, otherSubject},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(managerBinding, k8sAuthBinding, legacyBinding, sharedBinding).
+		Build()
+	r := &AuthorinoReconciler{Client: c, Scheme: s}
+	ctx := log.IntoContext(context.Background(), zap.New())
+
+	if err := r.RevokeClusterScopedPermissions(ctx, instance); err != nil {
+		t.Fatalf("RevokeClusterScopedPermissions() error = %v", err)
+	}
+
+	for _, b := range []*k8srbac.ClusterRoleBinding{managerBinding, k8sAuthBinding, legacyBinding} {
+		err := c.Get(ctx, client.ObjectKeyFromObject(b), &k8srbac.ClusterRoleBinding{})
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("expected ClusterRoleBinding %s to be deleted, got err = %v", b.Name, err)
+		}
+	}
+	gotShared := &k8srbac.ClusterRoleBinding{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(sharedBinding), gotShared); err != nil {
+		t.Fatalf("shared ClusterRoleBinding must be kept: %v", err)
+	}
+	if len(gotShared.Subjects) != 1 || gotShared.Subjects[0] != otherSubject {
+		t.Errorf("shared ClusterRoleBinding subjects = %+v, want only %+v", gotShared.Subjects, otherSubject)
 	}
 }

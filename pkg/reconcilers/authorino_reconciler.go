@@ -144,24 +144,27 @@ func (r *AuthorinoReconciler) ReconcileAuthorinoPermissions(ctx context.Context,
 		return err
 	}
 
-	// Best-effort migration: remove ClusterRoleBindings created with the legacy
-	// name scheme (<crName>-<suffix>). Those names omit the namespace, so
-	// instances sharing a CR name in different namespaces collided on a single
-	// cluster-scoped binding. This runs after the namespace-qualified bindings
-	// are reconciled, so this instance's own permissions are never dropped
-	// mid-reconcile. Note that when several instances shared a single legacy
-	// binding, deleting it here can briefly remove another instance's permissions
-	// until that instance reconciles and provisions its own namespace-qualified
-	// binding.
-	r.cleanupLegacyClusterRoleBindings(ctx, authorinoInstance)
-
-	return nil
+	// Migration: remove ClusterRoleBindings created with the legacy name scheme
+	// (<crName>-<suffix>). Those names omit the namespace, so instances sharing
+	// a CR name in different namespaces collided on a single cluster-scoped
+	// binding. This runs after the namespace-qualified bindings are reconciled,
+	// so this instance's own permissions are never dropped mid-reconcile. Note
+	// that when several instances shared a single legacy binding, deleting it
+	// here can briefly remove another instance's permissions until that instance
+	// reconciles and provisions its own namespace-qualified binding.
+	return r.cleanupLegacyClusterRoleBindings(ctx, authorinoInstance)
 }
 
 // cleanupLegacyClusterRoleBindings deletes the pre-namespace-qualified
-// ClusterRoleBindings (named <crName>-<suffix>) for this instance, if present.
-// It is best-effort: a missing binding is not an error, and other failures are
-// logged rather than surfaced so they don't block reconciliation.
+// ClusterRoleBindings (named <crName>-<suffix>) for this instance, if present,
+// and removes the instance from the shared "authorino" binding of early
+// operator versions.
+//
+// Deleting the per-instance legacy bindings is best-effort: failures are
+// logged rather than surfaced so they don't block reconciliation. Removing the
+// instance from the shared manager binding is not: it is the only thing that
+// stops a namespaced instance from keeping cluster-wide Secret access granted
+// before an upgrade, so a failure is returned and the reconciliation retried.
 //
 // The legacy name is <crName>-<suffix>, and crName is fully controlled by
 // whoever creates the Authorino CR. Deleting purely by name would let a tenant
@@ -170,7 +173,7 @@ func (r *AuthorinoReconciler) ReconcileAuthorinoPermissions(ctx context.Context,
 // once it is confirmed to belong to this instance: it must reference this
 // instance's ServiceAccount as a subject. Bindings that cannot be confirmed are
 // left in place.
-func (r *AuthorinoReconciler) cleanupLegacyClusterRoleBindings(ctx context.Context, authorinoInstance *api.Authorino) {
+func (r *AuthorinoReconciler) cleanupLegacyClusterRoleBindings(ctx context.Context, authorinoInstance *api.Authorino) error {
 	logger, _ := logr.FromContext(ctx)
 
 	for _, suffix := range []string{AuthorinoManagerClusterRoleBindingName, AuthorinoK8sAuthClusterRoleBindingName} {
@@ -183,35 +186,40 @@ func (r *AuthorinoReconciler) cleanupLegacyClusterRoleBindings(ctx context.Conte
 	// shared binding. Drop this instance from it: a cluster-wide instance already
 	// has its own binding at this point, and a namespaced one must not keep
 	// cluster-wide access through a grant left over from before an upgrade.
-	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
-	if err := r.removeFromSharedManagerClusterRoleBinding(ctx, authorinoResources.GetSubjectForRoleBinding(sa)); err != nil {
-		logger.Error(err, "failed to clean up shared legacy ClusterRoleBinding")
-	}
+	return r.removeFromSharedManagerClusterRoleBinding(ctx, ownSubject(authorinoInstance))
 }
 
 // deleteOwnedLegacyClusterRoleBinding deletes the legacy ClusterRoleBinding
 // named <crName>-<suffix> if it references this instance's ServiceAccount.
 // A missing binding, or one that belongs to another instance, is not an error.
 func (r *AuthorinoReconciler) deleteOwnedLegacyClusterRoleBinding(ctx context.Context, authorinoInstance *api.Authorino, suffix string) error {
+	return r.deleteOwnedClusterRoleBinding(ctx, fmt.Sprintf("%s-%s", authorinoInstance.Name, suffix), ownSubject(authorinoInstance))
+}
+
+// deleteOwnedClusterRoleBinding deletes the ClusterRoleBinding called name if
+// it lists subject. A missing binding, or one that does not list subject, is
+// not an error.
+//
+// ClusterRoleBinding names derived from a CR are not guaranteed to be unique:
+// a legacy <crName>-<suffix> name can equal a namespace-qualified
+// <namespace>.<crName>-<suffix> one (see authorinoClusterRoleBindingName). The
+// subject check keeps an instance from deleting a binding that belongs to
+// another instance.
+func (r *AuthorinoReconciler) deleteOwnedClusterRoleBinding(ctx context.Context, name string, subject k8srbac.Subject) error {
 	logger, _ := logr.FromContext(ctx)
 
-	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
-	ownSubject := authorinoResources.GetSubjectForRoleBinding(sa)
-	legacyName := fmt.Sprintf("%s-%s", authorinoInstance.Name, suffix)
-
 	binding := &k8srbac.ClusterRoleBinding{}
-	if err := r.Client.Get(ctx, client.ObjectKey{Name: legacyName}, binding); err != nil {
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: name}, binding); err != nil {
 		if k8serrors.IsNotFound(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to get legacy ClusterRoleBinding %s: %w", legacyName, err)
+		return fmt.Errorf("failed to get ClusterRoleBinding %s: %w", name, err)
 	}
 
-	if !authorinoResources.SubjectIncluded(binding.Subjects, ownSubject) {
+	if !authorinoResources.SubjectIncluded(binding.Subjects, subject) {
 		// The binding does not reference this instance's ServiceAccount, so
-		// it was created for a different Authorino instance (e.g. one sharing
-		// the CR name in another namespace). Leave it untouched.
-		logger.Info("skipping legacy ClusterRoleBinding not owned by this instance", "name", legacyName)
+		// it was created for a different Authorino instance. Leave it untouched.
+		logger.Info("skipping ClusterRoleBinding not owned by this instance", "name", name)
 		return nil
 	}
 
@@ -223,9 +231,15 @@ func (r *AuthorinoReconciler) deleteOwnedLegacyClusterRoleBinding(ctx context.Co
 		ResourceVersion: &binding.ResourceVersion,
 	}
 	if err := r.Client.Delete(ctx, binding, preconditions); err != nil && !k8serrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete legacy ClusterRoleBinding %s: %w", legacyName, err)
+		return fmt.Errorf("failed to delete ClusterRoleBinding %s: %w", name, err)
 	}
 	return nil
+}
+
+// ownSubject returns the RBAC subject of the instance's ServiceAccount.
+func ownSubject(authorinoInstance *api.Authorino) k8srbac.Subject {
+	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
+	return authorinoResources.GetSubjectForRoleBinding(sa)
 }
 
 func (r *AuthorinoReconciler) reconcileManagerClusterRoleBinding(ctx context.Context, authorinoInstance *api.Authorino) error {
@@ -235,20 +249,18 @@ func (r *AuthorinoReconciler) reconcileManagerClusterRoleBinding(ctx context.Con
 	}
 
 	sa := authorinoResources.GetAuthorinoServiceAccount(authorinoInstance.Namespace, authorinoInstance.Name, authorinoInstance.Labels)
+	binding := authorinoResources.GetAuthorinoClusterRoleBinding(authorinoInstance.Namespace, authorinoInstance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, authorinoInstance.Labels)
 
 	// if cluster scoped, ensure service account is in the binding
 	if authorinoInstance.Spec.ClusterWide {
-		binding := authorinoResources.GetAuthorinoClusterRoleBinding(authorinoInstance.Namespace, authorinoInstance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, authorinoInstance.Labels)
 		return r.reconcileClusterRoleBinding(ctx, binding, authorinoInstance)
 	}
 
 	// local namespace scope
-	// if switching from cluster-wide to namespaced, delete the ClusterRoleBinding
-	binding := authorinoResources.GetAuthorinoClusterRoleBinding(authorinoInstance.Namespace, authorinoInstance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, authorinoInstance.Labels)
-	TagObjectToDelete(binding)
-	r.reconcileClusterRoleBinding(ctx, binding, authorinoInstance)
-
-	return nil
+	// if switching from cluster-wide to namespaced, delete the ClusterRoleBinding.
+	// A failure is returned: the instance must not report Ready while it still
+	// has cluster-wide access.
+	return r.deleteOwnedClusterRoleBinding(ctx, binding.Name, ownSubject(authorinoInstance))
 }
 
 func (r *AuthorinoReconciler) reconcileManagerRoleBinding(ctx context.Context, authorinoInstance *api.Authorino) error {

@@ -2,6 +2,7 @@ package reconcilers
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -351,8 +352,8 @@ func TestReconcileServiceClusterIPMigration(t *testing.T) {
 								Details: &metav1.StatusDetails{
 									Causes: []metav1.StatusCause{
 										// API server reports "spec.clusterIPs[0]" (plural, indexed),
-						// not "spec.clusterIP" — the HasPrefix check must handle both.
-						{Field: "spec.clusterIPs[0]", Message: "may not change once set"},
+										// not "spec.clusterIP" — the HasPrefix check must handle both.
+										{Field: "spec.clusterIPs[0]", Message: "may not change once set"},
 									},
 								},
 							},
@@ -528,7 +529,9 @@ func TestCleanupLegacyClusterRoleBindings(t *testing.T) {
 		}
 		r, ctx := setupTestEnvironment(t, []client.Object{binding})
 
-		r.cleanupLegacyClusterRoleBindings(ctx, instance)
+		if err := r.cleanupLegacyClusterRoleBindings(ctx, instance); err != nil {
+			t.Fatalf("cleanupLegacyClusterRoleBindings() error = %v", err)
+		}
 
 		err := r.Client.Get(ctx, client.ObjectKey{Name: legacyName}, &k8srbac.ClusterRoleBinding{})
 		if !apierrors.IsNotFound(err) {
@@ -555,7 +558,9 @@ func TestCleanupLegacyClusterRoleBindings(t *testing.T) {
 		}
 		r, ctx := setupTestEnvironment(t, []client.Object{binding})
 
-		r.cleanupLegacyClusterRoleBindings(ctx, instance)
+		if err := r.cleanupLegacyClusterRoleBindings(ctx, instance); err != nil {
+			t.Fatalf("cleanupLegacyClusterRoleBindings() error = %v", err)
+		}
 
 		got := &k8srbac.ClusterRoleBinding{}
 		if err := r.Client.Get(ctx, client.ObjectKey{Name: legacyName}, got); err != nil {
@@ -579,7 +584,9 @@ func TestCleanupLegacyClusterRoleBindings(t *testing.T) {
 		}
 		r, ctx := setupTestEnvironment(t, []client.Object{shared})
 
-		r.cleanupLegacyClusterRoleBindings(ctx, instance)
+		if err := r.cleanupLegacyClusterRoleBindings(ctx, instance); err != nil {
+			t.Fatalf("cleanupLegacyClusterRoleBindings() error = %v", err)
+		}
 
 		got := &k8srbac.ClusterRoleBinding{}
 		if err := r.Client.Get(ctx, client.ObjectKey{Name: shared.Name}, got); err != nil {
@@ -587,6 +594,94 @@ func TestCleanupLegacyClusterRoleBindings(t *testing.T) {
 		}
 		if len(got.Subjects) != 1 || got.Subjects[0] != otherSubject {
 			t.Errorf("expected only %+v to remain, got %+v", otherSubject, got.Subjects)
+		}
+	})
+}
+
+func TestCleanupLegacyClusterRoleBindingsReturnsSharedBindingFailure(t *testing.T) {
+	instance := &api.Authorino{
+		ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "team-a"},
+	}
+	shared := &k8srbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleBindingName},
+		RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName},
+		Subjects:   []k8srbac.Subject{clusterRoleBindingSubject("team-a", "gateway")},
+	}
+	s := scheme.Scheme
+	if err := api.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(shared).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				return apierrors.NewConflict(k8srbac.Resource("clusterrolebindings"), obj.GetName(), nil)
+			},
+		}).Build()
+	r := &AuthorinoReconciler{Client: cl, Scheme: s}
+	ctx := log.IntoContext(context.Background(), zap.New())
+
+	if err := r.cleanupLegacyClusterRoleBindings(ctx, instance); err == nil {
+		t.Fatal("expected a failure to remove the instance from the shared binding to be returned")
+	}
+}
+
+func TestReconcileManagerClusterRoleBindingNamespaced(t *testing.T) {
+	managerRole := &k8srbac.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: AuthorinoManagerClusterRoleName}}
+
+	t.Run("deletes the instance's cluster-wide binding", func(t *testing.T) {
+		instance := &api.Authorino{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "team-a"}}
+		sa := authorinoResources.GetAuthorinoServiceAccount(instance.Namespace, instance.Name, nil)
+		binding := authorinoResources.GetAuthorinoClusterRoleBinding(instance.Namespace, instance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, nil)
+		r, ctx := setupTestEnvironment(t, []client.Object{managerRole, instance, binding})
+
+		if err := r.reconcileManagerClusterRoleBinding(ctx, instance); err != nil {
+			t.Fatalf("reconcileManagerClusterRoleBinding() error = %v", err)
+		}
+		err := r.Client.Get(ctx, client.ObjectKeyFromObject(binding), &k8srbac.ClusterRoleBinding{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected binding %q to be deleted, got err=%v", binding.Name, err)
+		}
+	})
+
+	t.Run("keeps a colliding binding of another instance", func(t *testing.T) {
+		// A legacy CR "team-a.gateway" in namespace "team" produced
+		// "team-a.gateway-authorino", the canonical name for "team-a"/"gateway".
+		instance := &api.Authorino{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "team-a"}}
+		foreign := clusterRoleBindingSubject("team", "team-a.gateway")
+		binding := &k8srbac.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-a.gateway-" + AuthorinoManagerClusterRoleBindingName},
+			RoleRef:    k8srbac.RoleRef{APIGroup: k8srbac.GroupName, Kind: "ClusterRole", Name: AuthorinoManagerClusterRoleName},
+			Subjects:   []k8srbac.Subject{foreign},
+		}
+		r, ctx := setupTestEnvironment(t, []client.Object{managerRole, instance, binding})
+
+		if err := r.reconcileManagerClusterRoleBinding(ctx, instance); err != nil {
+			t.Fatalf("reconcileManagerClusterRoleBinding() error = %v", err)
+		}
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(binding), &k8srbac.ClusterRoleBinding{}); err != nil {
+			t.Fatalf("expected colliding binding %q to be kept, got err=%v", binding.Name, err)
+		}
+	})
+
+	t.Run("returns a failure to delete the binding", func(t *testing.T) {
+		instance := &api.Authorino{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "team-a"}}
+		sa := authorinoResources.GetAuthorinoServiceAccount(instance.Namespace, instance.Name, nil)
+		binding := authorinoResources.GetAuthorinoClusterRoleBinding(instance.Namespace, instance.Name, AuthorinoManagerClusterRoleBindingName, AuthorinoManagerClusterRoleName, sa, nil)
+		s := scheme.Scheme
+		if err := api.AddToScheme(s); err != nil {
+			t.Fatal(err)
+		}
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(managerRole, instance, binding).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					return apierrors.NewInternalError(errors.New("boom"))
+				},
+			}).Build()
+		r := &AuthorinoReconciler{Client: cl, Scheme: s}
+		ctx := log.IntoContext(context.Background(), zap.New())
+
+		if err := r.reconcileManagerClusterRoleBinding(ctx, instance); err == nil {
+			t.Fatal("expected the delete failure to be returned")
 		}
 	})
 }
